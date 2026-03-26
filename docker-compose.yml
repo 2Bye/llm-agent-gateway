@@ -1,0 +1,143 @@
+version: "3.9"
+
+services:
+  # ── API Gateway ──────────────────────────────────────────────────────
+  gateway:
+    build: ./gateway
+    ports:
+      - "8000:8000"
+    environment:
+      PLATFORM_DEFAULT_STRATEGY: health_aware
+      PLATFORM_ENABLE_GUARDRAILS: "true"
+      PLATFORM_OTEL_EXPORTER_ENDPOINT: http://otel-collector:4318
+      PLATFORM_ENABLE_OTEL: "true"
+      PLATFORM_MLFLOW_TRACKING_URI: http://mlflow:5000
+      PLATFORM_ENABLE_MLFLOW: "true"
+    depends_on:
+      provider-openai:
+        condition: service_healthy
+      provider-anthropic:
+        condition: service_healthy
+      provider-replica:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    networks:
+      - platform
+
+  # ── Mock LLM Providers ──────────────────────────────────────────────
+  provider-openai:
+    build: ./mock_providers
+    ports:
+      - "8001:8000"
+    environment:
+      MODEL_NAME: gpt-4o
+      PROVIDER_NAME: mock-openai
+      LATENCY_MIN_MS: 100
+      LATENCY_MAX_MS: 400
+      ERROR_RATE: 0.02
+      TOKENS_PER_SECOND: 40
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    networks:
+      - platform
+
+  provider-anthropic:
+    build: ./mock_providers
+    ports:
+      - "8002:8000"
+    environment:
+      MODEL_NAME: claude-3-sonnet
+      PROVIDER_NAME: mock-anthropic
+      LATENCY_MIN_MS: 150
+      LATENCY_MAX_MS: 600
+      ERROR_RATE: 0.01
+      TOKENS_PER_SECOND: 35
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    networks:
+      - platform
+
+  provider-replica:
+    build: ./mock_providers
+    ports:
+      - "8003:8000"
+    environment:
+      MODEL_NAME: gpt-4o
+      PROVIDER_NAME: mock-openai-replica
+      LATENCY_MIN_MS: 200
+      LATENCY_MAX_MS: 500
+      ERROR_RATE: 0.05
+      TOKENS_PER_SECOND: 30
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    networks:
+      - platform
+
+  # ── OpenTelemetry Collector ──────────────────────────────────────────
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.108.0
+    volumes:
+      - ./otel-collector/config.yaml:/etc/otelcol-contrib/config.yaml
+    ports:
+      - "4317:4317"   # OTLP gRPC
+      - "4318:4318"   # OTLP HTTP
+      - "8888:8888"   # Prometheus metrics
+      - "8889:8889"   # Prometheus exporter
+    command: ["--config", "/etc/otelcol-contrib/config.yaml"]
+    networks:
+      - platform
+
+  # ── Prometheus ───────────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.54.0
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+    ports:
+      - "9090:9090"
+    depends_on:
+      - otel-collector
+    networks:
+      - platform
+
+  # ── Grafana ──────────────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:11.2.0
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/platform.json
+    volumes:
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards
+      - ./grafana/provisioning/dashboards/platform.json:/var/lib/grafana/dashboards/platform.json
+    depends_on:
+      - prometheus
+    networks:
+      - platform
+
+  # ── MLflow ───────────────────────────────────────────────────────────
+  mlflow:
+    build: ./mlflow
+    ports:
+      - "5000:5000"
+    networks:
+      - platform
+
+networks:
+  platform:
+    driver: bridge
